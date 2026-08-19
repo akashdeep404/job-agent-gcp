@@ -1,0 +1,536 @@
+Cloud Job Agent
+Comprehensive Project Documentation
+This document serves as the complete, step-by-step guide to understanding, building, and deploying the Cloud Job Agent on Google Cloud Platform (GCP). It includes the project's purpose, architecture, setup instructions, and exact placement for every piece of code.
+1. Project Overview
+What is the Purpose of this Project?
+The modern job search is tedious. Candidates spend hours reading descriptions, guessing if they are a good match, and tweaking their resumes. The Cloud Job Agent automates this process. It acts as a personal, AI-driven recruiter that finds jobs, reads your resume, scores how well you match each job, and even writes a customized version of your resume tailored specifically to the jobs you are highly qualified for.
+What Exactly Does it Do?
+Provides a Web Control Panel: You access a simple webpage to enter your desired job title, link to your master resume, and set a "match threshold" (e.g., 80%).
+Fetches Real Jobs: When triggered, the backend contacts the Remotive API (a remote job board) to pull active job listings based on your title.
+AI Resume Scoring: It passes the job descriptions and your master resume (stored securely in Google Cloud Storage) to Google's Gemini AI. The AI evaluates your skills against the job requirements and assigns a Match Score (0-100%).
+AI Resume Customization: For any job that scores above your threshold, the AI automatically rewrites your resume's professional summary and adds a tailored "Why this company" section.
+Dashboard Rendering: All results — including the scores, AI reasoning, and customized resumes — are saved to a database and displayed visually on your dashboard.
+2. Architecture & Tech Stack
+This application is completely Serverless. This means you don't manage physical servers, and you are only billed for the exact seconds the code is actively running.
+Frontend (Web UI): An HTML/JS interface that acts as your control panel and Job Dashboard.
+Backend (Cloud Run): A Node.js Express server. Cloud Run spins up when you need it and scales to zero when you don't, ensuring you only pay for exact compute time.
+Job Source (Remotive API): Instead of web scraping (which causes bot-blocks), we query Remotive's official public API to get clean job data.
+Database (Cloud Firestore): A NoSQL document database explicitly named job-agent-system. It stores your configuration, processed jobs, and execution logs.
+File Storage (Cloud Storage): A secure GCS bucket holding your master CV PDF.
+AI Engine (Google Gen AI SDK): We use the modern @google/genai SDK routed through Vertex AI. This allows Gemini to directly ingest the gs:// URI of your CV without downloading the file to the server.
+3. Preparation: GCP Environment & Permissions Setup
+Where to build this: You will build this entirely within your web browser using the Google Cloud Console (console.cloud.google.com).
+Step 3.1: Select Your Project
+Log into the Google Cloud Console.
+In the top-left corner (next to the Google Cloud logo), click the project dropdown.
+Select your project: [YOUR_PROJECT_ID].
+Step 3.2: Enable Necessary APIs
+Your project needs permission to use Google's specific services.
+Use the top search bar and type "APIs & Services", then press Enter.
+Click "+ ENABLE APIS AND SERVICES" at the top of the screen.
+Search for and enable the following five APIs one by one (click them, then click the blue "Enable" button):
+Cloud Run API
+Cloud Build API
+Cloud Firestore API
+Vertex AI API
+Cloud Storage API
+Step 3.3: Initialize the Database (Firestore)
+In the top search bar, search for Firestore and click on it.
+Click Create Database.
+Select Native Mode (if prompted).
+Region Selection: Choose your preferred region (e.g., [YOUR_REGION]).
+CRUCIAL DETAIL: Under the database name, do NOT leave it as (default). You must name it exactly: job-agent-system.
+Click Create.
+Step 3.4: Initialize File Storage (Cloud Storage)
+Search for Cloud Storage in the top bar and click on Buckets.
+Click + CREATE.
+Name your bucket something globally unique (e.g., [YOUR_UNIQUE_BUCKET_NAME]).
+Select Region: [YOUR_REGION]. Click Create.
+Once inside the bucket, click Upload Files and upload your master resume (e.g., resume.pdf).
+6. Once uploaded, click on the file name. Look for the URI field and copy it (it will look like gs://[YOUR_UNIQUE_BUCKET_NAME]/resume.pdf). Save this for later.
+Step 3.5: Configure IAM (Security Permissions)
+We must give the server permission to read your DB, read your CV, and use the AI.
+Search for IAM in the top bar and select IAM & Admin.
+Look through the list of principals (users/service accounts) for one ending in @developer.gserviceaccount.com. (This is the default Compute Engine service account).
+Click the Pencil Icon (Edit principal) on the far right of that row.
+Click + ADD ANOTHER ROLE and add these exactly:
+Vertex AI User
+Storage Object Viewer
+Cloud Datastore User
+Click Save.
+4. Local Project Initialization
+Where to do this: We will build the application using Google Cloud Shell (the terminal at the bottom of the GCP Console).
+In the top-right corner of the Google Cloud Console, click the icon that looks like a small terminal prompt >_ (Activate Cloud Shell).
+Step 4.1: Create Directory and package.json
+Run these commands to create your workspace. This block guarantees the package.json is perfectly formatted with the correct start script and modern dependencies.
+mkdir ~/job-agent
+cd ~/job-agent
+ 
+cat << 'EOF' > package.json
+{
+  "name": "job-agent",
+  "version": "1.0.0",
+  "description": "Job Agent on GCP",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "dependencies": {
+    "@google-cloud/firestore": "^7.9.0",
+    "@google/genai": "^0.1.2",
+    "axios": "^1.7.2",
+    "cheerio": "^1.0.0-rc.12",
+    "cors": "^2.8.5",
+    "dotenv": "^16.4.5",
+    "express": "^4.19.2"
+  }
+}
+EOF
+ 
+npm install
+Shell commands — run in Cloud Shell
+Step 4.2: Create the Folder Structure
+Run this command in the terminal to create the blank files we will write code into:
+mkdir services public
+touch server.js services/db.js services/search.js services/ai.js public/index.html
+Shell commands — run in Cloud Shell
+5. Writing the Backend Services
+Where to paste the code:
+In the Cloud Shell terminal menu bar, click the Open Editor button.
+Expand the job-agent folder on the left.
+Paste the following code into their respective files and Save (Ctrl+S / Cmd+S).
+File 1: Database Service (services/db.js)
+Purpose: Connects to our explicitly named Firestore database (job-agent-system).
+const { Firestore } = require('@google-cloud/firestore');
+ 
+// Explicitly connect to the named Firestore database to avoid 'Not Found' errors
+const db = new Firestore({
+    projectId: process.env.GOOGLE_CLOUD_PROJECT,
+    databaseId: 'job-agent-system' 
+});
+ 
+async function getProfile(userId = 'default_user') {
+    const doc = await db.collection('profiles').doc(userId).get();
+    return doc.exists ? doc.data() : null;
+}
+ 
+async function saveProfile(userId = 'default_user', data) {
+    await db.collection('profiles').doc(userId).set(data, { merge: true });
+}
+ 
+async function saveJobs(userId = 'default_user', jobs) {
+    const batch = db.batch();
+    jobs.forEach(job => {
+        const jobId = `${job.company}-${job.title}`.replace(/[^a-zA-Z0-9]/g, '');
+        const ref = db.collection('profiles').doc(userId).collection('jobs').doc(jobId);
+        batch.set(ref, job, { merge: true });
+    });
+    await batch.commit();
+}
+ 
+async function getJobs(userId = 'default_user') {
+    const snapshot = await db.collection('profiles').doc(userId).collection('jobs')
+        .orderBy('matchScore', 'desc')
+        .get();
+    
+    const jobs = [];
+    snapshot.forEach(doc => jobs.push({ id: doc.id, ...doc.data() }));
+    return jobs;
+}
+ 
+async function logEvent(level, message) {
+    await db.collection('logs').add({
+        timestamp: Firestore.FieldValue.serverTimestamp(),
+        level,
+        message
+    });
+    console.log(`[${level}] ${message}`);
+}
+ 
+module.exports = { db, getProfile, saveProfile, saveJobs, getJobs, logEvent };
+services/db.js
+File 2: Search Service (services/search.js)
+Purpose: Fetches jobs from the Remotive API and uses cheerio to strip HTML tags for clean AI processing.
+const axios = require('axios');
+const cheerio = require('cheerio');
+const { logEvent } = require('./db');
+ 
+async function searchRemotiveJobs(profile) {
+    await logEvent('INFO', `Searching Remotive API for: ${profile.role}`);
+    const jobs = [];
+    const apiUrl = `https://remotive.com/api/remote-jobs?search=${encodeURIComponent(profile.role)}`;
+ 
+    try {
+        const response = await axios.get(apiUrl);
+        const rawJobs = response.data.jobs || [];
+ 
+        const limit = profile.maxPerBoard || 10;
+        const limitedJobs = rawJobs.slice(0, limit);
+ 
+        limitedJobs.forEach(job => {
+            const cleanDescription = cheerio.load(job.description || '')('body').text().trim();
+ 
+            jobs.push({
+                title: job.title || '',
+                company: job.company_name || '',
+                location: job.candidate_required_location || 'Remote',
+                board: 'Remotive',
+                salary: job.salary || 'Varies',
+                posted: job.publication_date ? new Date(job.publication_date).toLocaleDateString() : 'Recently',
+                applyLink: job.url || '',
+                description: cleanDescription, 
+                matchScore: 0,
+                matchedSkills: '',
+                cvCustomized: 'No'
+            });
+        });
+ 
+        await logEvent('INFO', `Successfully fetched ${jobs.length} jobs from Remotive API.`);
+        return jobs;
+    } catch (error) {
+        await logEvent('ERROR', `Remotive Search Failed: ${error.message}`);
+        throw error;
+    }
+}
+ 
+module.exports = { searchRemotiveJobs };
+services/search.js
+File 3: AI Service (services/ai.js)
+Purpose: Uses the modern @google/genai SDK routed through Vertex AI to utilize Cloud Run's IAM credentials, avoiding API key crashes.
+const { GoogleGenAI } = require('@google/genai');
+const { logEvent } = require('./db');
+ 
+const ai = new GoogleGenAI({
+    vertexai: {
+        project: process.env.GOOGLE_CLOUD_PROJECT,
+        location: process.env.GOOGLE_CLOUD_REGION
+    }
+});
+ 
+async function generateAIContent(prompt, requireJson = false, cvGsUri = null) {
+    const parts = [];
+    
+    if (cvGsUri) {
+        const mimeType = cvGsUri.toLowerCase().endsWith('.pdf') ? 'application/pdf' : 'text/plain';
+        parts.push({ fileData: { mimeType: mimeType, fileUri: cvGsUri } });
+    }
+    
+    parts.push({ text: prompt });
+    
+    const response = await ai.models.generateContent({
+        model: 'gemini-2.5-flash',
+        contents: parts,
+        config: {
+            maxOutputTokens: 8192,
+            temperature: 0.2,
+            responseMimeType: requireJson ? "application/json" : "text/plain"
+        }
+    });
+    
+    return response.text || '';
+}
+ 
+async function scoreJobsWithAI(jobs, profile) {
+    const BATCH_SIZE = 5;
+    let scoredJobs = [];
+ 
+    for (let i = 0; i < jobs.length; i += BATCH_SIZE) {
+        const batch = jobs.slice(i, i + BATCH_SIZE);
+        const jobList = batch.map((j, idx) => `Job ${idx+1}: "${j.title}" at ${j.company}`).join('\n');
+ 
+        const prompt = `You are a career advisor. Score how well each job matches the candidate based on their attached CV.
+        PROFILE TARGET: Role: ${profile.role}
+        JOBS TO EVALUATE:
+        ${jobList}
+        
+        Respond with ONLY a JSON array in the exact same order:
+        [{"score": 85, "matchedSkills": ["skill1"], "reasoning": "reason"}]`;
+        
+        try {
+            const rawResponse = await generateAIContent(prompt, true, profile.cvGsUri);
+            const parsed = JSON.parse(rawResponse.trim());
+            
+            const processedBatch = batch.map((job, idx) => {
+                const result = Array.isArray(parsed) ? (parsed[idx] || {}) : {};
+                return {
+                    ...job,
+                    matchScore: Math.min(100, Math.max(0, parseInt(result.score) || 50)),
+                    matchedSkills: Array.isArray(result.matchedSkills) ? result.matchedSkills.join(', ') : (result.matchedSkills || ''),
+                    aiReasoning: result.reasoning || ''
+                };
+            });
+            scoredJobs.push(...processedBatch);
+        } catch (err) {
+            await logEvent('ERROR', `Scoring failed for batch: ${err.message}`);
+            scoredJobs.push(...batch.map(j => ({ ...j, matchScore: 50, aiReasoning: "Scoring failed" })));
+        }
+    }
+    return scoredJobs.sort((a, b) => b.matchScore - a.matchScore);
+}
+ 
+async function customizeCvsForTopJobs(jobs, profile) {
+    const topJobs = jobs.filter(j => j.matchScore >= parseInt(profile.minMatch || 80)).slice(0, 5);
+    const customizedJobs = [];
+    
+    for (const job of topJobs) {
+        try {
+            await logEvent('INFO', `Customizing CV for ${job.company}`);
+            const prompt = `Rewrite the attached CV for this job: ${job.title} at ${job.company}.
+            1. Add: "Why ${job.company}: <one sentence reason>" at the top.
+            2. Rewrite the professional summary.
+            Return ONLY the customized CV text.`;
+ 
+            const customCv = await generateAIContent(prompt, false, profile.cvGsUri);
+            customizedJobs.push({ ...job, customCv: customCv, cvCustomized: 'Yes' });
+            
+            await new Promise(resolve => setTimeout(resolve, 1500)); 
+        } catch (e) {
+            customizedJobs.push(job);
+        }
+    }
+    
+    const uncustomizedJobs = jobs.filter(j => !topJobs.includes(j));
+    return [...customizedJobs, ...uncustomizedJobs].sort((a, b) => b.matchScore - a.matchScore);
+}
+ 
+module.exports = { scoreJobsWithAI, customizeCvsForTopJobs };
+services/ai.js
+File 4: Application Server (server.js)
+Purpose: The Express router. It explicitly binds to 0.0.0.0, which Cloud Run requires to successfully route traffic into the container port. Location: Root directory (~/job-agent/server.js).
+const express = require('express');
+const cors = require('cors');
+const { getProfile, saveProfile, saveJobs, getJobs, logEvent } = require('./services/db');
+const { searchRemotiveJobs } = require('./services/search');
+const { scoreJobsWithAI, customizeCvsForTopJobs } = require('./services/ai');
+ 
+const app = express();
+app.use(cors());
+app.use(express.json());
+app.use(express.static('public')); 
+ 
+app.get('/api/profile', async (req, res) => {
+    const profile = await getProfile();
+    res.json(profile || {});
+});
+ 
+app.post('/api/profile', async (req, res) => {
+    await saveProfile('default_user', req.body);
+    res.json({ success: true });
+});
+ 
+app.get('/api/jobs', async (req, res) => {
+    try {
+        const jobs = await getJobs('default_user');
+        res.json({ success: true, jobs });
+    } catch (error) {
+        res.status(500).json({ success: false, error: error.message });
+    }
+});
+ 
+app.post('/api/run-agent', async (req, res) => {
+    try {
+        await logEvent('INFO', '*** Agent Execution Started ***');
+        const profile = await getProfile();
+        
+        if (!profile) throw new Error("Configuration missing. Please save profile first.");
+        
+        const rawJobs = await searchRemotiveJobs(profile);
+        if (rawJobs.length === 0) throw new Error("No jobs found via API.");
+        
+        await logEvent('INFO', '--- Scoring against GCS CV ---');
+        let processedJobs = await scoreJobsWithAI(rawJobs, profile);
+        
+        if (profile.cvGsUri) {
+             await logEvent('INFO', '--- Generating custom CVs ---');
+             processedJobs = await customizeCvsForTopJobs(processedJobs, profile);
+        }
+        
+        await logEvent('INFO', '--- Saving to Firestore ---');
+        await saveJobs('default_user', processedJobs);
+        
+        res.json({ success: true, message: `Processed and stored ${processedJobs.length} jobs.` });
+    } catch (error) {
+        await logEvent('ERROR', error.toString());
+        res.status(500).json({ success: false, error: error.message });
+    }
+});
+ 
+const PORT = process.env.PORT || 8080;
+app.listen(PORT, '0.0.0.0', () => console.log(`Server listening on port ${PORT}`));
+server.js
+6. Frontend Development
+File 5: Web Interface (public/index.html)
+Purpose: A configuration form and live-updating dashboard that reads scored jobs and custom CVs directly from Firestore.
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <title>Cloud Job Agent</title>
+    <style>
+        body { font-family: system-ui, sans-serif; background: #f4f7f6; color: #333; padding: 20px; max-width: 1000px; margin: 0 auto; }
+        .card { background: white; padding: 30px; border-radius: 12px; box-shadow: 0 4px 12px rgba(0,0,0,0.05); margin-bottom: 20px; }
+        h2 { margin-top: 0; color: #1a1a2e; }
+        .form-group { margin-bottom: 20px; }
+        label { display: block; margin-bottom: 8px; font-weight: 600; font-size: 14px; }
+        input { width: 100%; padding: 12px; border: 1px solid #ddd; border-radius: 6px; box-sizing: border-box; }
+        button { padding: 14px; border: none; border-radius: 6px; font-weight: bold; cursor: pointer; margin-bottom: 12px; font-size: 15px; width: 48%; }
+        .btn-save { background: #e2e8f0; color: #1e293b; }
+        .btn-run { background: #0f172a; color: white; float: right; }
+        #statusBox { padding: 15px; border-radius: 6px; margin-top: 20px; font-weight: 500; display: none; clear: both;}
+        .info { background: #e0f2fe; color: #0369a1; }
+        .success { background: #dcfce7; color: #15803d; }
+        .error { background: #fee2e2; color: #b91c1c; }
+        
+        .job-grid { display: grid; grid-template-columns: 1fr; gap: 15px; margin-top: 20px; }
+        .job-card { background: #fff; border: 1px solid #e2e8f0; border-radius: 8px; padding: 20px; position: relative; }
+        .job-card h3 { margin: 0 0 10px 0; font-size: 18px; color: #0f172a; }
+        .job-score { position: absolute; top: 20px; right: 20px; background: #dcfce7; color: #15803d; padding: 5px 10px; border-radius: 20px; font-weight: bold; font-size: 14px; }
+        .job-score.low { background: #fee2e2; color: #b91c1c; }
+        .job-score.med { background: #fef08a; color: #854d0e; }
+        .job-details { font-size: 14px; color: #64748b; margin-bottom: 10px; }
+        .job-reasoning { font-size: 14px; background: #f8fafc; padding: 10px; border-left: 4px solid #94a3b8; margin-bottom: 15px; }
+        .btn-apply { display: inline-block; background: #2563eb; color: white; padding: 8px 16px; text-decoration: none; border-radius: 4px; font-size: 14px; font-weight: bold; }
+        details { margin-top: 15px; font-size: 14px; }
+        summary { font-weight: bold; cursor: pointer; color: #2563eb; }
+        pre { background: #f8fafc; padding: 15px; border-radius: 6px; white-space: pre-wrap; font-family: inherit; }
+    </style>
+</head>
+<body>
+    <div class="card">
+        <h2>🤖 Agent Configuration</h2>
+        <div class="form-group">
+            <label>Target Role</label>
+            <input id="role" type="text" placeholder="e.g. Lead Machine Learning Engineer">
+        </div>
+        <div class="form-group">
+            <label>Cloud Storage CV URI</label>
+            <input id="cvGsUri" type="text" placeholder="gs://your-bucket-name/your-cv.pdf">
+        </div>
+        <div class="form-group">
+            <label>Auto-Customize Threshold (Match %)</label>
+            <input id="minMatch" type="number" value="80" min="50" max="100">
+        </div>
+        <button class="btn-save" onclick="saveConfiguration()">💾 Save Configuration</button>
+        <button class="btn-run" onclick="triggerAgent()">▶️ Run AI Agent</button>
+        <div id="statusBox"></div>
+    </div>
+ 
+    <div class="card">
+        <h2>📋 Processed Jobs Dashboard</h2>
+        <div id="jobsContainer" class="job-grid">
+            <p>Loading jobs from database...</p>
+        </div>
+    </div>
+ 
+    <script>
+        const statusBox = document.getElementById('statusBox');
+ 
+        function updateStatus(message, type) {
+            statusBox.style.display = 'block';
+            statusBox.className = type;
+            statusBox.innerText = message;
+        }
+ 
+        async function init() {
+            const res = await fetch('/api/profile');
+            const data = await res.json();
+            document.getElementById('role').value = data.role || '';
+            document.getElementById('cvGsUri').value = data.cvGsUri || '';
+            document.getElementById('minMatch').value = data.minMatch || 80;
+            loadJobs();
+        }
+ 
+        async function loadJobs() {
+            const container = document.getElementById('jobsContainer');
+            try {
+                const res = await fetch('/api/jobs');
+                const data = await res.json();
+                
+                if (data.success && data.jobs.length > 0) {
+                    container.innerHTML = ''; 
+                    data.jobs.forEach(job => {
+                        let scoreClass = 'low';
+                        if (job.matchScore >= 80) scoreClass = ''; 
+                        else if (job.matchScore >= 60) scoreClass = 'med'; 
+ 
+                        const card = document.createElement('div');
+                        card.className = 'job-card';
+                        card.innerHTML = `
+                            <div class="job-score ${scoreClass}">${job.matchScore}% Match</div>
+                            <h3>${job.title}</h3>
+                            <div class="job-details">🏢 ${job.company}  |  📍 ${job.location}  |  💰 ${job.salary}</div>
+                            <div class="job-reasoning"><strong>AI Reasoning:</strong> ${job.aiReasoning}</div>
+                            <a href="${job.applyLink}" target="_blank" class="btn-apply">Apply Now</a>
+                            
+                            ${job.cvCustomized === 'Yes' ? `
+                            <details>
+                                <summary>📄 View Customized AI Resume</summary>
+                                <pre>${job.customCv}</pre>
+                            </details>` : ''}
+                        `;
+                        container.appendChild(card);
+                    });
+                } else {
+                    container.innerHTML = '<p>No jobs found. Configure your agent and click "Run AI Agent" above.</p>';
+                }
+            } catch (error) {
+                container.innerHTML = '<p style="color:red;">Failed to load jobs from the database.</p>';
+            }
+        }
+ 
+        async function saveConfiguration() {
+            const data = {
+                role: document.getElementById('role').value,
+                cvGsUri: document.getElementById('cvGsUri').value,
+                minMatch: parseInt(document.getElementById('minMatch').value),
+                maxPerBoard: 10
+            };
+            updateStatus('Saving to Firestore...', 'info');
+            await fetch('/api/profile', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(data) });
+            updateStatus('Configuration Saved!', 'success');
+        }
+ 
+        async function triggerAgent() {
+            updateStatus('Scraping Remotive & running AI... Tracking logs in GCP.', 'info');
+            try {
+                const res = await fetch('/api/run-agent', { method: 'POST' });
+                const result = await res.json();
+                if (result.success) {
+                    updateStatus(`✅ ${result.message}`, 'success');
+                    loadJobs();
+                } else {
+                    updateStatus(`❌ Failed: ${result.error}`, 'error');
+                }
+            } catch (err) {
+                updateStatus(`❌ Request Error: ${err.message}`, 'error');
+            }
+        }
+ 
+        init();
+    </script>
+</body>
+</html>
+public/index.html
+7. Deployment
+Run the final deployment command in your Cloud Shell terminal (ensure you are no longer in the editor and back at the ~/job-agent prompt) to push the code live.
+PROJECT_ID="[YOUR_PROJECT_ID]"
+REGION="[YOUR_REGION]"
+ 
+gcloud run deploy job-agent-service \
+  --source . \
+  --region $REGION \
+  --set-env-vars GOOGLE_CLOUD_PROJECT=$PROJECT_ID,GOOGLE_CLOUD_REGION=$REGION \
+  --allow-unauthenticated
+Shell commands — run in Cloud Shell
+Click the generated URL provided in the terminal output to access your fully functional, serverless AI agent.
+8. Teardown & Resource Cleanup
+To avoid future costs, follow these commands to clean up the environment when finished.
+Option 1: Delete Compute and Storage Containers
+This deletes the Cloud Run server (which costs nothing when inactive) and the Artifact Registry images (which can incur minor storage costs over time). This does not delete your Firestore data or CV.
+gcloud run services delete job-agent-service --region [YOUR_REGION] --quiet
+gcloud artifacts repositories delete cloud-run-source-deploy --location=[YOUR_REGION] --quiet
+Shell commands — run in Cloud Shell
+Option 2: Total Project Deletion (Ultimate Safety)
+If you want to permanently erase the data, the CV bucket, the database, and the entire project in one step to guarantee zero future billing:
+gcloud projects delete [YOUR_PROJECT_ID]
+Shell command — run in Cloud Shell
